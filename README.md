@@ -101,9 +101,19 @@ pipeline: use the separate full-model encoder pipe instead. Given a JSONL file
 with `instruction` and `output` strings (or a Hub dataset with these columns):
 
 ```bash
-python encoder_pipe.py train --model bert-base-uncased --dataset examples.jsonl --output-dir outputs/bert-diffusion --max-updates 1000
+python encoder_pipe.py train --model bert-base-uncased --dataset examples.jsonl --output-dir outputs/bert-diffusion --batch-size 8 --gradient-accumulation-steps 4 --max-updates 1000
 python encoder_pipe.py sample --model outputs/bert-diffusion --prompt "Explain diffusion" --gen-length 64 --steps 64 --gif-output outputs/fill.gif
 ```
+
+`--gradient-accumulation-steps` defaults to `1`; larger values accumulate
+microbatches before each optimizer update, so the effective batch size is
+`--batch-size` multiplied by the accumulation steps. `--max-updates` counts
+optimizer updates.
+
+AdamW is the default training optimizer. To use Muon for linear-layer matrix
+weights while retaining AdamW for embeddings, biases, and other parameters, pass
+`--optimizer muon`; `--muon-learning-rate` defaults to `0.02`, while
+`--learning-rate` sets the AdamW rate for the remaining parameters.
 
 For a text-only corpus with a `text` column, use `--input-column ''
 --output-column text`; sampling then uses an empty prompt. Training randomly masks

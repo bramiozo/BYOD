@@ -19,9 +19,14 @@ def main():
     train.add_argument("--output-column", default="output")
     train.add_argument("--max-length", type=int, default=256)
     train.add_argument("--batch-size", type=int, default=8)
+    train.add_argument("--gradient-accumulation-steps", type=int, default=1,
+                       help="Number of batches to accumulate per optimizer update")
     train.add_argument("--max-updates", type=int, default=1000)
     train.add_argument("--max-samples", type=int, help="Stream at most this many usable rows (avoids downloading the whole dataset)")
     train.add_argument("--learning-rate", type=float, default=5e-5)
+    train.add_argument("--optimizer", choices=("adamw", "muon"), default="adamw")
+    train.add_argument("--muon-learning-rate", type=float, default=0.02,
+                       help="Muon rate for linear weights; AdamW uses --learning-rate for other parameters")
     train.add_argument("--ngram-repetition-weight", type=float, default=1.0,
                        help="Boost loss when an incorrect prediction repeats a visible answer n-gram; 1 disables it")
     train.add_argument("--ngram-size", type=int, default=3, help="Size of repeated answer n-grams (at least 2)")
@@ -52,9 +57,12 @@ def main():
         train_encoder(args.model, args.dataset, Path(args.output_dir),
                       input_column=args.input_column or None, output_column=args.output_column,
                       max_length=args.max_length, batch_size=args.batch_size,
-                      max_updates=args.max_updates, learning_rate=args.learning_rate,
+                      max_updates=args.max_updates,
+                      gradient_accumulation_steps=args.gradient_accumulation_steps,
+                      learning_rate=args.learning_rate,
                       validation_fraction=args.validation_fraction, seed=args.seed, device=args.device,
                       max_samples=args.max_samples,
+                      optimizer_name=args.optimizer, muon_learning_rate=args.muon_learning_rate,
                       ngram_repetition_weight=args.ngram_repetition_weight,
                       ngram_size=args.ngram_size)
     else:

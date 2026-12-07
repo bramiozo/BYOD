@@ -139,13 +139,98 @@ def _rows(dataset, input_column, output_column):
         yield {"instruction": item[input_column] if input_column else "", "output": item[output_column], "_index": index}
 
 
+def _zeropower_via_newton_schulz(matrix: torch.Tensor, steps: int) -> torch.Tensor:
+    """Approximate the orthogonal factor of a matrix with Newton-Schulz steps."""
+    x = matrix.float()
+    x = x / (torch.linalg.vector_norm(x) + 1e-7)
+    transposed = x.shape[0] > x.shape[1]
+    if transposed:
+        x = x.mT
+    for _ in range(steps):
+        gram = x @ x.mT
+        correction = -4.7750 * gram + 2.0315 * (gram @ gram)
+        x = 3.4445 * x + correction @ x
+    return x.mT if transposed else x
+
+
+class _Muon(torch.optim.Optimizer):
+    """Muon update for matrix weights; use AdamW for other parameter types."""
+
+    def __init__(self, params, *, lr=0.02, momentum=0.95, weight_decay=0.01, ns_steps=5):
+        if lr <= 0 or not math.isfinite(lr):
+            raise ValueError("Muon learning rate must be finite and positive")
+        if not 0 <= momentum < 1:
+            raise ValueError("Muon momentum must be in [0, 1)")
+        if weight_decay < 0 or not math.isfinite(weight_decay) or ns_steps < 1:
+            raise ValueError("Muon weight decay must be non-negative and ns_steps must be positive")
+        super().__init__(params, dict(lr=lr, momentum=momentum, weight_decay=weight_decay,
+                                      ns_steps=ns_steps))
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for group in self.param_groups:
+            lr = group["lr"]
+            for parameter in group["params"]:
+                gradient = parameter.grad
+                if gradient is None:
+                    continue
+                if gradient.is_sparse:
+                    raise RuntimeError("Muon does not support sparse gradients")
+                if parameter.ndim != 2:
+                    raise RuntimeError("Muon can only update matrix parameters")
+                state = self.state[parameter]
+                momentum_buffer = state.get("momentum_buffer")
+                if momentum_buffer is None:
+                    momentum_buffer = state["momentum_buffer"] = torch.zeros_like(parameter)
+                momentum_buffer.lerp_(gradient, 1 - group["momentum"])
+                update = gradient.lerp(momentum_buffer, group["momentum"])
+                update = _zeropower_via_newton_schulz(update, group["ns_steps"])
+                if group["weight_decay"]:
+                    parameter.mul_(1 - lr * group["weight_decay"])
+                scale = max(1.0, parameter.shape[0] / parameter.shape[1]) ** 0.5
+                parameter.add_(update.to(parameter.dtype), alpha=-lr * scale)
+        return loss
+
+
+def _build_encoder_optimizers(model, optimizer_name: str, learning_rate: float,
+                              muon_learning_rate: float):
+    optimizer_name = optimizer_name.lower()
+    if optimizer_name == "adamw":
+        return [torch.optim.AdamW(model.parameters(), lr=learning_rate)]
+    if optimizer_name != "muon":
+        raise ValueError("optimizer_name must be 'adamw' or 'muon'")
+
+    embedding_ids = {id(module.weight) for module in model.modules()
+                     if isinstance(module, torch.nn.Embedding)}
+    linear_weight_ids = {id(module.weight) for module in model.modules()
+                         if isinstance(module, torch.nn.Linear)}
+    parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    muon_parameters = [parameter for parameter in parameters
+                       if id(parameter) in linear_weight_ids and id(parameter) not in embedding_ids]
+    muon_ids = {id(parameter) for parameter in muon_parameters}
+    adamw_parameters = [parameter for parameter in parameters if id(parameter) not in muon_ids]
+    if not muon_parameters:
+        raise ValueError("Muon requires at least one trainable nn.Linear weight")
+
+    optimizers = [_Muon(muon_parameters, lr=muon_learning_rate)]
+    if adamw_parameters:
+        optimizers.append(torch.optim.AdamW(adamw_parameters, lr=learning_rate))
+    return optimizers
+
+
 def train_encoder(
     model_name: str, dataset_name: str, output_dir: str | Path, *,
     input_column: str | None = "instruction", output_column: str = "output",
     max_length: int = 256, batch_size: int = 8, max_updates: int = 1000,
+    gradient_accumulation_steps: int = 1,
     learning_rate: float = 5e-5, validation_fraction: float = 0.05,
     seed: int = 42, device: str | None = None, max_samples: int | None = None,
     ngram_repetition_weight: float = 1.0, ngram_size: int = 3,
+    optimizer_name: str = "adamw", muon_learning_rate: float = 0.02,
 ):
     """Fine-tune a full masked-LM and save the best validation checkpoint.
 
@@ -156,8 +241,13 @@ def train_encoder(
     from datasets import load_dataset
 
     token = os.getenv("HF_TOKEN")
-    if max_updates < 1 or batch_size < 1 or learning_rate <= 0 or not 0 < validation_fraction < 1:
-        raise ValueError("max_updates, batch_size and learning_rate must be positive; validation_fraction must be in (0, 1)")
+    if (max_updates < 1 or batch_size < 1 or gradient_accumulation_steps < 1
+            or learning_rate <= 0 or not 0 < validation_fraction < 1):
+        raise ValueError("max_updates, batch_size, gradient_accumulation_steps and learning_rate must be positive; validation_fraction must be in (0, 1)")
+    if optimizer_name.lower() not in {"adamw", "muon"}:
+        raise ValueError("optimizer_name must be 'adamw' or 'muon'")
+    if optimizer_name.lower() == "muon" and (muon_learning_rate <= 0 or not math.isfinite(muon_learning_rate)):
+        raise ValueError("muon_learning_rate must be finite and positive")
     if max_samples is not None and max_samples < 2:
         raise ValueError("max_samples must be at least 2")
     if not math.isfinite(ngram_repetition_weight) or ngram_repetition_weight < 1:
@@ -208,26 +298,31 @@ def train_encoder(
     validation_collate = EncoderCollator(tokenizer, max_length, seed=seed)
     train_loader = DataLoader(train_rows, batch_size=batch_size, shuffle=True, collate_fn=collate)
     val_loader = DataLoader(val_rows, batch_size=batch_size, collate_fn=validation_collate)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
+    optimizers = _build_encoder_optimizers(model, optimizer_name, learning_rate, muon_learning_rate)
     output.mkdir(parents=True, exist_ok=True)
     best = math.inf
     iterator = iter(train_loader)
     for step in range(1, max_updates + 1):
-        try:
-            batch = next(iterator)
-        except StopIteration:
-            iterator = iter(train_loader)
-            batch = next(iterator)
-        batch = {key: value.to(device) for key, value in batch.items()}
         model.train()
-        optimizer.zero_grad()
-        logits = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
-        loss = encoder_loss(logits, batch, ngram_repetition_weight=ngram_repetition_weight,
-                            ngram_size=ngram_size, mask_token_id=tokenizer.mask_token_id)
-        if not torch.isfinite(loss):
-            raise FloatingPointError(f"Non-finite encoder training loss at step {step}")
-        loss.backward()
-        optimizer.step()
+        for optimizer in optimizers:
+            optimizer.zero_grad(set_to_none=True)
+        accumulated_loss = 0.0
+        for _ in range(gradient_accumulation_steps):
+            try:
+                batch = next(iterator)
+            except StopIteration:
+                iterator = iter(train_loader)
+                batch = next(iterator)
+            batch = {key: value.to(device) for key, value in batch.items()}
+            logits = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
+            loss = encoder_loss(logits, batch, ngram_repetition_weight=ngram_repetition_weight,
+                                ngram_size=ngram_size, mask_token_id=tokenizer.mask_token_id)
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f"Non-finite encoder training loss at step {step}")
+            (loss / gradient_accumulation_steps).backward()
+            accumulated_loss += loss.detach().item() / gradient_accumulation_steps
+        for optimizer in optimizers:
+            optimizer.step()
         if step == max_updates or step % max(1, max_updates // 20) == 0:
             model.eval()
             total = 0.0
@@ -240,7 +335,7 @@ def train_encoder(
             metric = total / len(val_rows)
             if not math.isfinite(metric):
                 raise FloatingPointError(f"Non-finite encoder validation loss at step {step}")
-            print(f"step {step}/{max_updates}: train={loss.item():.4f} validation={metric:.4f}", flush=True)
+            print(f"step {step}/{max_updates}: train={accumulated_loss:.4f} validation={metric:.4f}", flush=True)
             if metric < best:
                 best = metric
                 model.save_pretrained(output, safe_serialization=True)

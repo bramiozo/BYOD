@@ -7,7 +7,9 @@ import sys
 import pytest
 import torch
 
-from diffusion_lm.encoder import EncoderCollator, encoder_loss, generate_encoder, load_encoder
+from diffusion_lm.encoder import (
+    EncoderCollator, _build_encoder_optimizers, encoder_loss, generate_encoder, load_encoder,
+)
 
 
 class TinyTokenizer:
@@ -119,6 +121,31 @@ def test_ngram_weight_penalizes_only_wrong_repeats_from_visible_answer_context()
         encoder_loss(logits, batch, ngram_repetition_weight=2)
 
 
+def test_muon_uses_linear_matrices_and_adamw_handles_other_parameters():
+    model = torch.nn.Module()
+    model.embedding = torch.nn.Embedding(8, 4)
+    model.projection = torch.nn.Linear(4, 3)
+    model.norm = torch.nn.LayerNorm(3)
+    optimizers = _build_encoder_optimizers(model, "muon", 1e-3, 0.02)
+
+    muon_ids = {id(parameter) for parameter in optimizers[0].param_groups[0]["params"]}
+    adamw_ids = {id(parameter) for parameter in optimizers[1].param_groups[0]["params"]}
+    assert id(model.projection.weight) in muon_ids
+    assert id(model.embedding.weight) in adamw_ids
+    assert id(model.projection.bias) in adamw_ids
+    assert id(model.norm.weight) in adamw_ids
+
+    before = {id(parameter): parameter.detach().clone() for parameter in model.parameters()}
+    tokens = torch.tensor([1, 2, 3])
+    loss = model.norm(model.projection(model.embedding(tokens))).square().sum()
+    loss.backward()
+    for optimizer in optimizers:
+        optimizer.step()
+    assert all(torch.isfinite(parameter).all() for parameter in model.parameters())
+    assert not torch.equal(model.projection.weight, before[id(model.projection.weight)])
+    assert not torch.equal(model.embedding.weight, before[id(model.embedding.weight)])
+
+
 def test_encoder_sampler_keeps_prompt_and_uses_sep_to_stop():
     tokenizer = TinyTokenizer()
     model = FixedModel()
@@ -215,7 +242,7 @@ def test_tiny_local_mlm_train_save_reload_and_sample(tmp_path):
         "--dataset", str(data), "--input-column", "question",
         "--output-column", "answer", "--max-samples", "6",
         "--output-dir", str(output), "--max-length", "48",
-        "--batch-size", "2", "--max-updates", "1",
+        "--batch-size", "2", "--gradient-accumulation-steps", "2", "--max-updates", "1",
         "--ngram-repetition-weight", "2", "--ngram-size", "2",
         "--validation-fraction", "0.25", "--device", "cpu",
     ], cwd=tmp_path, env=env, text=True, capture_output=True, timeout=90, check=True)
